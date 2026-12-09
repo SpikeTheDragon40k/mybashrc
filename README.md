@@ -83,13 +83,29 @@ When `nvidia-smi` is available, the `.bashrc` adds:
 | `archup --check` | `upc` | Report only, changes nothing |
 | `archup --mirrors` | `upm` | Refresh the mirrorlist with reflector, then update |
 
-Other flags: `--yes`, `--no-aur`, `--no-flatpak`, `--no-snapshot`. New terminals show how many updates are pending (refreshed in the background every 6 hours).
+Other flags: `--yes`, `--no-aur`, `--no-flatpak`, `--no-local`, `--no-snapshot`. New terminals show how many updates are pending (refreshed in the background every 6 hours).
 
 What it checks and fixes:
 
 - **Before updating:** stale pacman lock, free space on `/` and `/boot`, a `pacman -Syu` dry run, Arch news since your last upgrade, IgnorePkg pins that only cover part of a package set, NVIDIA module packages out of sync with `nvidia-utils`, packages newer than the repos (`-Syuu` only after a clean dry run), packages in no repo and not in the AUR, AUR `-debug` packages, NVIDIA and DKMS modules missing for any installed kernel, and a running kernel whose modules were deleted by an update without a reboot.
-- **While updating:** a snapper snapshot (unless snap-pac already takes one), keyrings first, then repos, AUR and Flatpak.
+- **While updating:** a snapper snapshot (unless snap-pac already takes one), keyrings first, then repos, AUR, your own PKGBUILD packages and Flatpak.
 - **After updating:** missing kernel headers, DKMS rebuilds for every kernel (with the build log on failure), GRUB regeneration when kernels change, AUR packages that need a rebuild, `.pacnew` files, orphans, cache trimming (keeps 3 versions for downgrades), failed units, and whether you should reboot.
+
+### Your own packages (not in a repo or the AUR)
+
+Packages you build from your own PKGBUILD go in `LOCAL_PKGS`, as `name=source` pairs separated by spaces. The source is a folder with the PKGBUILD, or a git URL with the PKGBUILD's folder after `#`. archup then:
+
+- shows them as yours, instead of "in no repo and not in the AUR"
+- checks them for updates: `-git` packages by comparing the installed commit with the branch on the server, others by comparing the version with the PKGBUILD's
+- rebuilds and installs updates with `makepkg -sirc` (also when a library update breaks them)
+
+The default covers sshman:
+
+```ini
+LOCAL_PKGS="sshman-git=https://github.com/sshman-org/sshman.git#packaging/arch/sshman-git"
+```
+
+Setting `LOCAL_PKGS` in `archup.conf` replaces this list, so include sshman-git in it if you add your own (for example `LOCAL_PKGS="sshman-git=https://github.com/sshman-org/sshman.git#packaging/arch/sshman-git mytool=~/src/mytool"`). Git sources are kept in `~/.cache/archup/pkgbuilds/`.
 
 Packages you build yourself whose name also exists in the AUR: add them to `IgnorePkg` in `/etc/pacman.conf`. paru and yay then never replace them with the AUR version, and archup leaves them out of its AUR updates.
 

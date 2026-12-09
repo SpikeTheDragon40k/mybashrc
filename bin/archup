@@ -13,20 +13,22 @@
 #   * -Syuu downgrading CachyOS-built leftovers (pahole -> linux-cachyos-headers)
 #                                                          (-Syu by default, -Syuu dry-run first)
 #   * packages that exist in no repo and not in the AUR (stale leftovers)
+#   * your own packages built from a PKGBUILD (LOCAL_PKGS): checked for new
+#     versions/commits and rebuilt with makepkg
 #   * IgnorePkg pins that only cover part of a package set (partial upgrades)
 #   * stale pacman lock, low disk space, Arch news (manual interventions),
 #     snapshots before updating, GRUB entries after kernel changes,
 #     AUR rebuilds after library bumps, .pacnew files, orphans, cache, failed units
 #
 # Usage: archup [--check] [--yes] [--mirrors] [--no-aur] [--no-flatpak]
-#               [--no-snapshot] [--help]
+#               [--no-local] [--no-snapshot] [--help]
 #
 # Run as your normal user; it calls sudo itself.
 
 set -uo pipefail
 shopt -s nullglob
 
-readonly VERSION="1.1.4"
+readonly VERSION="1.2.0"
 readonly SELF=${0##*/}
 
 # ------------------------------------------------------------------ settings
@@ -37,11 +39,17 @@ AUR_HELPER=paru
 EXCLUDE_PKGS=""
 # add your region in archup.conf, e.g. "--country Italy,Germany --protocol https ..."
 REFLECTOR_ARGS="--protocol https --age 12 --latest 20 --sort rate"
+# your own packages that aren't in a repo or the AUR, as name=source pairs
+# (space-separated). source = a directory with the PKGBUILD, or a git URL
+# with the PKGBUILD's folder after '#'. archup checks them for updates and
+# rebuilds them with makepkg.
+LOCAL_PKGS="sshman-git=https://github.com/sshman-org/sshman.git#packaging/arch/sshman-git"
 KEEP_CACHE=3          # package versions kept in the pacman cache (you downgrade from it!)
 MIN_ROOT_MB=3072
 MIN_BOOT_MB=150
 DO_AUR=1
 DO_FLATPAK=1
+DO_LOCAL=1
 DO_SNAPSHOT=1
 DO_MIRRORS=0
 CHECK_ONLY=0
@@ -49,12 +57,15 @@ ASSUME_YES=0
 
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}/archup/archup.conf
 STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/archup
+CACHE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/archup
 LOG=/dev/null
 
 # ------------------------------------------------------------------- state
 declare -A KPKG=()        # kernel version -> pkgbase
+declare -A LOCAL_SRC=()   # own package -> source (from LOCAL_PKGS)
+declare -A LOCAL_DIR=()   # own package -> directory with its PKGBUILD
 WARNINGS=() PROBLEMS=() BLOCKERS=() REBOOT_REASONS=()
-REPO_UPD=() REPO_UPD_NAMES=() AUR_UPD=() FP_UPD=()
+REPO_UPD=() REPO_UPD_NAMES=() AUR_UPD=() FP_UPD=() LOCAL_UPD=()
 IGNORED=() FOREIGN=() ORPHAN_FOREIGN=() NEWER=()
 NV_MISMATCH=() NV_NOMOD=() DKMS_MISSING=() DKMS_NOHDR=()
 PACNEW=() ORPHANS=() FAILED_UNITS=()
@@ -124,12 +135,13 @@ $SELF $VERSION — check, resolve and update Arch (repos + AUR + Flatpak)
   --mirrors      refresh the mirrorlist with reflector first
   --no-aur       skip AUR packages
   --no-flatpak   skip Flatpak
+  --no-local     skip your own PKGBUILD packages (LOCAL_PKGS)
   --no-snapshot  don't take a snapper snapshot before updating
   -h, --help     this help
 
 Config: $CONF  (KEY=value: AUR_HELPER, REFLECTOR_ARGS,
-        EXCLUDE_PKGS, KEEP_CACHE, MIN_ROOT_MB, MIN_BOOT_MB, DO_AUR, DO_FLATPAK,
-        DO_SNAPSHOT, DO_MIRRORS)
+        EXCLUDE_PKGS, LOCAL_PKGS, KEEP_CACHE, MIN_ROOT_MB, MIN_BOOT_MB, DO_AUR,
+        DO_FLATPAK, DO_LOCAL, DO_SNAPSHOT, DO_MIRRORS)
 Logs:   $STATE_DIR/
 EOF
 }
@@ -143,7 +155,7 @@ load_conf() {
     val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
     val=${val#\"}; val=${val%\"}; val=${val#\'}; val=${val%\'}
     case $key in
-      AUR_HELPER|EXCLUDE_PKGS|REFLECTOR_ARGS|KEEP_CACHE|MIN_ROOT_MB|MIN_BOOT_MB|DO_AUR|DO_FLATPAK|DO_SNAPSHOT|DO_MIRRORS)
+      AUR_HELPER|EXCLUDE_PKGS|LOCAL_PKGS|REFLECTOR_ARGS|KEEP_CACHE|MIN_ROOT_MB|MIN_BOOT_MB|DO_AUR|DO_FLATPAK|DO_LOCAL|DO_SNAPSHOT|DO_MIRRORS)
         printf -v "$key" '%s' "$val" ;;
       *) echo "$SELF: ignoring unknown key '$key' in $CONF" >&2 ;;
     esac
@@ -158,6 +170,7 @@ parse_args() {
       --mirrors)     DO_MIRRORS=1 ;;
       --no-aur)      DO_AUR=0 ;;
       --no-flatpak)  DO_FLATPAK=0 ;;
+      --no-local)    DO_LOCAL=0 ;;
       --no-snapshot) DO_SNAPSHOT=0 ;;
       -h|--help)     usage; exit 0 ;;
       *) echo "$SELF: unknown option $1" >&2; usage >&2; exit 2 ;;
@@ -227,6 +240,40 @@ for n in names:
     if n not in found:
         print(n)
 PY
+}
+
+load_local() {   # LOCAL_PKGS "name=source ..." -> LOCAL_SRC
+  local e es=()
+  read -ra es <<<"$LOCAL_PKGS"
+  for e in "${es[@]}"; do
+    [[ $e == *=* ]] || { warn "LOCAL_PKGS entry '$e' is not name=source: ignored"; continue; }
+    LOCAL_SRC[${e%%=*}]=${e#*=}
+  done
+}
+is_local() { [[ -n ${LOCAL_SRC[$1]:-} ]]; }
+
+# print the directory holding the PKGBUILD for an own package; a git source is
+# cloned (and refreshed) under $CACHE_DIR/pkgbuilds/<name>
+local_pkgbuild_dir() {
+  local name=$1 src=${LOCAL_SRC[$1]} url sub repo dir
+  case $src in
+    /*|~*) dir=${src/#\~/$HOME} ;;
+    *)
+      url=${src%%#*}; sub=""
+      [[ $src == *#* ]] && sub=${src#*#}
+      repo="$CACHE_DIR/pkgbuilds/$name"
+      if [[ -d $repo/.git ]]; then
+        # reset: makepkg rewrites pkgver in the PKGBUILD; untracked build files stay as a cache
+        git -C "$repo" fetch -q --depth 1 origin &&
+          git -C "$repo" reset -q --hard FETCH_HEAD || return 1
+      else
+        mkdir -p "${repo%/*}"
+        git clone -q --depth 1 "$url" "$repo" || return 1
+      fi
+      dir=$repo${sub:+/$sub} ;;
+  esac
+  [[ -f $dir/PKGBUILD ]] || return 1
+  printf '%s\n' "$dir"
 }
 
 arch_news() {     # news items newer than the last full upgrade in pacman.log
@@ -340,6 +387,7 @@ check_updates() {
     mapfile -t all < <("$AUR_HELPER" -Qua 2>/dev/null | awk 'NF')
     AUR_UPD=()
     for line in "${all[@]}"; do
+      is_local "${line%% *}" && continue   # built from your own PKGBUILD, not the AUR
       if [[ $line == *'[ignored]'* ]] || is_ignored "${line%% *}"; then held+=("${line%% *}")
       else AUR_UPD+=("$line"); fi
     done
@@ -350,6 +398,7 @@ check_updates() {
   fi
 
   info "repo updates: ${#REPO_UPD[@]}   AUR: $( ((DO_AUR)) && echo ${#AUR_UPD[@]} || echo skipped)   Flatpak: $( ((DO_FLATPAK)) && echo ${#FP_UPD[@]} || echo skipped)"
+  check_local
   local crit
   crit=$(printf '%s\n' "${REPO_UPD[@]}" "${AUR_UPD[@]}" |
          grep -E '^(linux[^ ]*|[^ ]*nvidia[^ ]*|systemd|glibc|mesa|lib32-mesa|amd-ucode|intel-ucode|grub|mkinitcpio|[^ ]*keyring) ')
@@ -357,6 +406,47 @@ check_updates() {
     say "  ${B}important updates:${N}"
     indent <<<"$crit"
   fi
+}
+
+check_local() {
+  (( DO_LOCAL )) || return 0
+  local name dir srcinfo iv nv url frag ref ihash rhash
+  for name in "${!LOCAL_SRC[@]}"; do
+    installed "$name" || continue
+    if ! dir=$(local_pkgbuild_dir "$name"); then
+      warn "$name: no PKGBUILD at ${LOCAL_SRC[$name]} (not reachable?): can't check it"
+      continue
+    fi
+    LOCAL_DIR[$name]=$dir
+    srcinfo=$(cd "$dir" && makepkg --printsrcinfo 2>/dev/null) || {
+      warn "$name: makepkg --printsrcinfo failed in $dir"; continue; }
+    iv=$(pkg_ver "$name")
+    url=$(awk -F' = ' '$1 ~ /^[[:space:]]*source$/ && $2 ~ /git\+/ {print $2; exit}' <<<"$srcinfo")
+    url=${url#*::}; url=${url#git+}
+    frag=""; [[ $url == *#* ]] && frag=${url#*#}; url=${url%%#*}
+    ihash=$(grep -oE '[.]g?[0-9a-f]{7,40}(-[0-9.]+)?$' <<<"$iv" | sed -E 's/^[.]g?//; s/-[0-9.]+$//')
+    if [[ -n $url && -n $ihash && $frag != commit=* ]]; then
+      # VCS package: compare the installed commit with the branch/tag head
+      case $frag in
+        branch=*) ref="refs/heads/${frag#branch=}" ;;
+        tag=*)    ref="refs/tags/${frag#tag=}" ;;
+        *)        ref=HEAD ;;
+      esac
+      rhash=$(git ls-remote "$url" "$ref" 2>/dev/null | awk 'NR==1{print $1}')
+      if [[ -z $rhash ]]; then warn "$name: couldn't reach $url"
+      elif [[ $rhash == "$ihash"* ]]; then ok "$name $iv — your PKGBUILD, up to date"
+      else LOCAL_UPD+=("$name $iv -> ${rhash:0:7} (new commits)"); fi
+    else
+      nv=$(awk -F' = ' '$1 ~ /^[[:space:]]*epoch$/{e=$2":"} $1 ~ /^[[:space:]]*pkgver$/{v=$2} $1 ~ /^[[:space:]]*pkgrel$/{r=$2} END{print e v "-" r}' <<<"$srcinfo")
+      if (( $(vercmp "$nv" "$iv") > 0 )); then LOCAL_UPD+=("$name $iv -> $nv")
+      else ok "$name $iv — your PKGBUILD, up to date"; fi
+    fi
+  done
+  if ((${#LOCAL_UPD[@]})); then
+    say "  ${B}your PKGBUILDs (rebuilt with makepkg):${N}"
+    printf '%s\n' "${LOCAL_UPD[@]}" | indent
+  fi
+  return 0
 }
 
 check_ignored() {
@@ -425,10 +515,13 @@ check_foreign() {
   if ! ((${#FOREIGN[@]})); then ok "no foreign (AUR/manual) packages"; return; fi
   info "${#FOREIGN[@]} foreign packages (AUR or manually installed)"
   # pkg-debug = debug symbols split off by makepkg's "debug" option, never in the AUR
-  local p dbg=() rest=()
+  local p dbg=() rest=() own=()
   for p in "${FOREIGN[@]}"; do
-    if [[ $p == *-debug ]]; then dbg+=("$p"); else rest+=("$p"); fi
+    if [[ $p == *-debug ]]; then dbg+=("$p")
+    elif is_local "$p"; then own+=("$p")
+    else rest+=("$p"); fi
   done
+  ((${#own[@]})) && ok "built from your own PKGBUILDs (LOCAL_PKGS, archup updates them): ${own[*]}"
   if ((${#dbg[@]})); then
     warn "${#dbg[@]} debug-symbol packages from AUR builds (wasted space): ${dbg[*]}"
     say "      remove them and add !debug to OPTIONS in /etc/makepkg.conf to stop new ones"
@@ -691,12 +784,26 @@ do_update() {
     else ok "AUR packages already up to date"; fi
   fi
 
+  local l
+  for l in "${LOCAL_UPD[@]}"; do
+    build_local "${l%% *}" || warn "${l%% *}: makepkg failed (see output above)"
+  done
+
   if (( DO_FLATPAK )); then
     if ((${#FP_UPD[@]})); then run flatpak update -y || warn "flatpak update had errors"
     else ok "Flatpaks already up to date"; fi
     run flatpak uninstall --unused -y >/dev/null 2>&1 || true
   fi
   return 0
+}
+
+# rebuild + install an own package from its PKGBUILD
+build_local() {
+  local dir=${LOCAL_DIR[$1]:-}
+  [[ -n $dir ]] || dir=$(local_pkgbuild_dir "$1") || return 1
+  say "  ${B}$1${N} from $dir"
+  # -s deps, -r drop build-only deps again, -i install, -c clean up
+  ( cd "$dir" && run makepkg -sirc --noconfirm )
 }
 
 # ------------------------------------------------------------------ after
@@ -752,9 +859,14 @@ post_update() {
   if has checkrebuild && (( DO_AUR )); then
     local rb=()
     mapfile -t rb < <(checkrebuild 2>/dev/null | awk '$1=="foreign"{print $2}')
+    local p aur_rb=() own_rb=()
+    for p in "${rb[@]}"; do if is_local "$p"; then own_rb+=("$p"); else aur_rb+=("$p"); fi; done
     if ((${#rb[@]})); then
-      warn "AUR packages broken by library updates: ${rb[*]}"
-      ask "Rebuild them now?" y && run "$AUR_HELPER" -S --rebuild "${rb[@]}"
+      warn "AUR/own packages broken by library updates: ${rb[*]}"
+      if ask "Rebuild them now?" y; then
+        ((${#aur_rb[@]})) && run "$AUR_HELPER" -S --rebuild "${aur_rb[@]}"
+        for p in "${own_rb[@]}"; do build_local "$p" || warn "$p: makepkg failed"; done
+      fi
     else ok "no AUR package needs a rebuild"; fi
   fi
 
@@ -807,6 +919,7 @@ main() {
   load_conf
   parse_args "$@"
   preflight
+  load_local
   say "${B}$SELF $VERSION${N}  $(date '+%F %T')  $( ((CHECK_ONLY)) && echo '(check only)')"
   pick_aur_helper
 
