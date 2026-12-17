@@ -191,6 +191,10 @@ pkg_available() {
     esac
 }
 
+# Note on set -e: it is switched off inside any function called from an if,
+# a ! or a || / && list (e.g. "pkg_install foo || true"). Steps that must not
+# fail silently in those functions get an explicit "|| return 1".
+
 # --- Abstracted package installation ---
 # Installs only the packages that exist in the repos, so one missing name
 # doesn't make apt/dnf refuse the whole list. Returns 1 if anything was missing.
@@ -243,7 +247,7 @@ pkg_install() {
             print_colored "$RED" "Error: Unsupported package manager '$PKG_MGR'."
             exit 1
             ;;
-    esac
+    esac || return 1 # explicit: set -e is off when the caller uses if/||
 
     [ -z "$missing" ]
 }
@@ -638,7 +642,7 @@ install_nvidia_driver() {
             nv_ver=$(echo "$nv_pkg" | tr -dc '0-9')
             if [ -n "$nv_pkg" ] && [ "$nv_ver" -ge 570 ]; then
                 pkg_install "linux-headers-$(uname -r)" || true
-                pkg_install "$nv_pkg"
+                pkg_install "$nv_pkg" || return 1
             else
                 add_note "No nvidia-driver-5xx-open (>= 570) in your repos. Try 'sudo ubuntu-drivers install' or the graphics-drivers PPA."
             fi
@@ -648,15 +652,16 @@ install_nvidia_driver() {
             nv_ver=$(apt-cache policy nvidia-open-kernel-dkms 2>/dev/null | sed -n 's/.*Candidate: \([0-9]*\).*/\1/p')
             pkg_install "linux-headers-$(uname -r)" || true
             if [ -n "$nv_ver" ] && [ "$nv_ver" -ge 570 ]; then
-                pkg_install nvidia-open-kernel-dkms nvidia-driver firmware-misc-nonfree
+                pkg_install nvidia-open-kernel-dkms nvidia-driver firmware-misc-nonfree || return 1
             else
                 print_colored "$YELLOW" "Debian's driver is missing or older than 570, using NVIDIA's official repo..."
                 nv_tmp=$(mktemp -d)
                 nv_repo="debian${VERSION_ID:-13}"
                 if curl -fsSL "https://developer.download.nvidia.com/compute/cuda/repos/$nv_repo/x86_64/cuda-keyring_1.1-1_all.deb" -o "$nv_tmp/cuda-keyring.deb"; then
-                    $SUDO dpkg -i "$nv_tmp/cuda-keyring.deb"
-                    pkg_refresh
-                    pkg_install nvidia-open
+                    if ! { $SUDO dpkg -i "$nv_tmp/cuda-keyring.deb" && pkg_refresh && pkg_install nvidia-open; }; then
+                        rm -rf "$nv_tmp"
+                        return 1
+                    fi
                 else
                     add_note "Could not reach NVIDIA's $nv_repo repo. See https://docs.nvidia.com/datacenter/tesla/driver-installation-guide/"
                 fi
@@ -673,11 +678,11 @@ install_nvidia_driver() {
                 print_colored "$YELLOW" "Enabling RPM Fusion..."
                 $SUDO dnf install -y \
                     "https://mirrors.rpmfusion.org/free/$rf_path/rpmfusion-free-release-$rf_ver.noarch.rpm" \
-                    "https://mirrors.rpmfusion.org/nonfree/$rf_path/rpmfusion-nonfree-release-$rf_ver.noarch.rpm"
+                    "https://mirrors.rpmfusion.org/nonfree/$rf_path/rpmfusion-nonfree-release-$rf_ver.noarch.rpm" || return 1
             fi
             # Build the open kernel modules (the closed ones don't support RTX 50)
-            echo "%_with_kmod_nvidia_open 1" | $SUDO tee /etc/rpm/macros.nvidia-kmod >/dev/null
-            pkg_install akmod-nvidia xorg-x11-drv-nvidia-cuda xorg-x11-drv-nvidia-power
+            echo "%_with_kmod_nvidia_open 1" | $SUDO tee /etc/rpm/macros.nvidia-kmod >/dev/null || return 1
+            pkg_install akmod-nvidia xorg-x11-drv-nvidia-cuda xorg-x11-drv-nvidia-power || return 1
             add_note "Fedora: wait ~5 min before rebooting so akmods can build the module (check: 'modinfo -F version nvidia')."
             if command_exists mokutil && mokutil --sb-state 2>/dev/null | grep -qi enabled; then
                 add_note "Secure Boot is on: run 'sudo mokutil --import /etc/pki/akmods/certs/public_key.der' and enroll the key on next boot."
@@ -701,7 +706,7 @@ install_nvidia_driver() {
                 done
             fi
             # shellcheck disable=SC2086
-            pkg_install $nv_pkgs
+            pkg_install $nv_pkgs || return 1
             pkg_install lib32-nvidia-utils 2>/dev/null || add_note "Enable [multilib] in /etc/pacman.conf for 32-bit (Steam) support, then install lib32-nvidia-utils."
             ;;
         opensuse)
